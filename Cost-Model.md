@@ -35,9 +35,7 @@ Add a `cost` section to the simulation config, for example:
   "profile": "cost-profiles/cloud/aws-<date>.json",
   "policy": "gpu_hour_rental",
   "region": "us-east-1",
-  "pricing": "on_demand",
-  "billing_increment_s": 1,
-  "billing_minimum_s": 60
+  "pricing": "on_demand"
 }
 ```
 
