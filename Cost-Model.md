@@ -1,34 +1,28 @@
 # Cost Model
 
-The cost layer (`opal/cost/`) prices a finished simulation run: what the infrastructure Opal simulated would have cost to rent, per stage, with a breakdown and plots. It is **opt-in**: without a `cost` section in the config, Opal behaves exactly as before.
+The cost layer (`opal/cost/`) prices a finished simulation run: what the infrastructure Opal simulated would have cost to rent, per stage, with a breakdown and plots. It is **opt-in**: it runs only when the config has a `cost` section.
 
 The cost is a **lower bound**: the least a cloud would charge for exactly what Opal simulated. Instances start and stop instantly, each is billed for exactly its run time (unless [billing granularity](#billing-granularity) is set). For now it bills the GPU instances only.
 
 ## Architecture
 
 ```
- Opal run                            Price profile (cost-profiles/)
- stage statistics + sim config       dated $ per instance and region
-        |                                         |
-        v                                         |
-   1. Usage            what was provisioned       |
-   stage_usage()       and used, no prices        |
-        |                                         v
-        +------------->  3. Policy  <------  2. Profile
-                         gpu_hour_rental()   gpu_instances()
-                         how usage and prices become money
-                               |
-                               v
-                         4. Report  ->  stage_N/opal_cost.json + console summary + plots
-                         price_run(), report_run_cost(), format_report(), plots.py
+ Opal run                          Price profile
+ (stats + config)                  (cost-profiles/)
+       |                                 |
+       v                                 v
+   1. Usage  --->  3. Policy  <---  2. Profile
+                       |
+                       v
+                   4. Report  --->  opal_cost.json, console summary, plots
 ```
 
 Plain functions in `opal/cost/cost_model.py` (plots in `opal/cost/plots.py`); `python -m opal.cost` (`opal/cost/__main__.py`) is the offline entry point.
 
-- **Usage** reads the stage statistics (`StageStatistics.to_dict()`, the same content as `opal_stats.json`) and the `worker.hw` config; no prices.
-- **Profile** is a dated data file of instance prices; a new provider, region or date is a new file, not new code.
-- **Policy** is one way of computing cost: a function registered by name in `POLICIES`.
-- **Report** is what gets written, printed and plotted.
+- **Usage** (`stage_usage()`) reads the stage statistics (`StageStatistics.to_dict()`, the same content as `opal_stats.json`) and the `worker.hw` config; no prices.
+- **Profile** (`gpu_instances()`) is a dated data file of instance prices; a new provider, region or date is a new file.
+- **Policy** is one way of computing cost: a function registered by name in `POLICIES`, e.g. `gpu_hour_rental()`.
+- **Report** (`price_run()`, `report_run_cost()`) is what gets written, printed and plotted.
 
 The layer runs from `OpalSimulator.run()` right after `write_simulation_data()`.
 
@@ -129,28 +123,24 @@ It reads `sim_config.json` and every `stage_N/opal_stats.json`; command-line opt
 
 ### `gpu_hour_rental`
 
-Rented instance-hours times the instance price. Whole instances are billed, as a cloud does.
+Rented instance-hours times the instance price. Whole instances are billed, as a cloud does: a worker's `tp` GPUs (`worker.hw.tp`) must fit in one instance, and rented GPUs that hold no worker are billed as unused.
 
 ```
 workers_per_instance = floor(gpus_per_instance / tp)
-instances            = mean over the stage of ceil(workers / workers_per_instance)   # pricing.instances
+instances            = mean over the stage of ceil(workers / workers_per_instance)
 usd_per_gpu_hour     = instance_usd_per_hour / gpus_per_instance
 
-gpu_busy         = busy_gpu_hours                                    # gpu_hours.*; each line costs
-gpu_idle         = provisioned_gpu_hours - busy_gpu_hours            #   gpu_hours * usd_per_gpu_hour
+gpu_busy         = busy_gpu_hours                           # a batch is running
+gpu_idle         = provisioned_gpu_hours - busy_gpu_hours   # a worker is up, no batch
 gpu_unused       = max(0, instances * gpus_per_instance * hours - provisioned_gpu_hours)
-billing_rounding = rounding_instance_hours * gpus_per_instance       # 0 unless billing_* is set
+billing_rounding = rounding_instance_hours * gpus_per_instance   # 0 unless billing_* is set
 
+each line costs its GPU-hours * usd_per_gpu_hour, and they add up to
 total_usd = (instances * hours + rounding_instance_hours) * instance_usd_per_hour
 ```
 
-`tp` is `worker.hw.tp`; `provisioned_gpu_hours` and `busy_gpu_hours` are in `usage` (see [Output](#output)). "X of Y rented GPUs" compares the workers' GPUs (`mean_workers * tp`) with the GPUs of the rented instances (`instances * gpus_per_instance`).
-
-- **Workers** come from the router, which records the number of active workers once per simulated second (`Router._per_second_stats`). A stage shorter than one second has no samples and uses `simulation.num_workers`.
-- **Instances**: a worker's `worker.hw.tp` GPUs must fit in one instance (Opal doesn't model traffic between instances), so an instance holds `floor(gpus_per_instance / tp)` workers, and instance types with fewer GPUs than `tp` are skipped. Each per-second sample needs `ceil(workers / workers_per_instance)` instances; `instances` is their mean over the stage and `instances * hours` the instance-hours. This stays exact when the router adds workers.
-- **Choice**: in each region, the instance type with the lowest cost per hour (`instances * instance_usd_per_hour`, still defined for a stage that never ran); on a tie, the one needing fewer instances. With `region` unset, the cheapest region (`cost_usd`, rounding included).
-- **Busy, idle and unused**: the GPU-hours of the workers (`provisioned_gpu_hours = mean_workers * tp * duration / 3600`) are split into `gpu_busy`, while a batch runs, and `gpu_idle`, the rest. `gpu_unused` is the GPUs rented with the instance that hold no worker. All lines are priced at `usd_per_gpu_hour`.
-- **Busy time** comes from the router, which records once per simulated second the GPU-busy seconds that all workers added in that second (`per_unit_gpu_busy_time`, see [[Statistics collection and processing]]). `busy_gpu_hours = sum(per_unit_gpu_busy_time) * tp / 3600`. A batch counts when it ends, so one that crosses a stage boundary lands in the later stage; `busy_gpu_hours` is capped at `provisioned_gpu_hours`.
+- **Workers and busy time** come from the router, sampled once per simulated second (see [[Router]]); `provisioned_gpu_hours = mean_workers * tp * hours`.
+- **Instance type**: the one that hosts the workers for the lowest cost per hour, in `region`, or in the cheapest region if `region` is unset.
 
 ### Billing granularity
 
@@ -172,7 +162,7 @@ If a policy needs a quantity that `stage_usage()` doesn't return yet, add it the
 
 ## Per-session cost
 
-For an agent trace (the OTel trace replay, where every request carries a `session_id`), each stage's bill is also split between sessions: `gpu_busy` by weighted tokens, the rest of the bill by time open. A session's time open is split into time at the LLM (a request queued or generating) and gaps (no request at the LLM: a tool runs or the user thinks).
+For an agent trace (the OTel trace replay, where every request carries a `session_id`), each stage's bill is also split between sessions: `gpu_busy` by weighted tokens, the rest by the time each session is open. The per-session costs add up to the stage total.
 
 ```
 session_cost    = gpu_busy * weighted_tokens / total_weighted_tokens
@@ -182,18 +172,13 @@ weighted_tokens = token_weights.output * output_tokens
                 + token_weights.recomputed_input * (input_tokens - cached_tokens)
                 + token_weights.cached_input * cached_tokens
 
-open_s = last_completion - first_arrival   # of the session's requests, at the router
-gap_s  = open_s - at_llm_s                 # at_llm_s: length of the union of its (arrival, completion) spans
+open_s = last_completion - first_arrival   # the session's first request to its last
+gap_s  = open_s - at_llm_s                 # at_llm_s: time with a request queued or generating
 ```
 
-Token counts are summed over the session's requests, and `total_*` over all sessions of the stage; the per-session costs add up to the stage total. It needs `raw_session_ids` and `arrival_completion_times` from the stage statistics ([[Statistics collection and processing]]). `sessions` in the report holds the number of sessions, `median_usd` / `p90_usd` / `max_usd`, the mean `open_s` / `at_llm_s` / `gap_s`, `gap_pct`, and `per_session`.
+A gap is time with no request at the LLM: a tool runs or the user thinks.
 
-**Choosing `token_weights`.** Only the ratios matter, since the split shares a known bill. Take them from published numbers of real serving systems rather than from the simulator, so they can be checked:
-
-- **recomputed input:** large-scale DeepSeek serving measures an uncached input token at about 0.43–0.46 of an output token: SGLang on 96 H100 serves 52.3k input and 22.3k output tokens/s per node ([LMSYS, 2025](https://lmsys.org/blog/2025-05-05-large-scale-ep/)), and DeepSeek's own fleet 73.7k and 14.8k with 56% of the input cached ([DeepSeek, 2025](https://github.com/deepseek-ai/open-infra-index/blob/main/202502OpenSourceWeek/day_6_one_more_thing_deepseekV3R1_inference_system_overview.md)). List prices put it at 0.2–0.33 ([Anthropic](https://platform.claude.com/docs/en/about-claude/pricing), [DeepSeek](https://api-docs.deepseek.com/quick_start/pricing), October 2026);
-- **cached input:** no measured figure is published; list prices charge 0.005–0.02 of an output token.
-
-The default is the middle of those ranges (`{"output": 1.0, "recomputed_input": 0.3, "cached_input": 0.01}`). To charge output tokens only, set the other two weights to 0.
+**`token_weights`** (default `{"output": 1.0, "recomputed_input": 0.3, "cached_input": 0.01}`): only the ratios matter. An uncached input token costs about 0.43–0.46 of an output token in large-scale DeepSeek serving ([LMSYS, 2025](https://lmsys.org/blog/2025-05-05-large-scale-ep/), [DeepSeek, 2025](https://github.com/deepseek-ai/open-infra-index/blob/main/202502OpenSourceWeek/day_6_one_more_thing_deepseekV3R1_inference_system_overview.md)) and 0.2–0.33 in list prices ([Anthropic](https://platform.claude.com/docs/en/about-claude/pricing), [DeepSeek](https://api-docs.deepseek.com/quick_start/pricing), October 2026); a cached one 0.005–0.02 in list prices. To charge output tokens only, set the other two weights to 0.
 
 ## Assumptions
 
