@@ -1,8 +1,8 @@
 # Cost Model
 
-The cost layer (`opal/cost/`) prices a finished simulation run: what the infrastructure Opal simulated would have cost to rent, per stage, with a breakdown and plots. It is **opt-in**: without a `cost` section in the config, Opal behaves exactly as before. Tracking issue: [#58](https://github.com/IBM/opal-sim/issues/58) (the cost part of [#54](https://github.com/IBM/opal-sim/issues/54)).
+The cost layer (`opal/cost/`) prices a finished simulation run: what the infrastructure Opal simulated would have cost to rent, per stage, with a breakdown and plots. It is **opt-in**: without a `cost` section in the config, Opal behaves exactly as before.
 
-The cost is a **lower bound**: the least a cloud would charge for exactly what Opal simulated. Instances start and stop instantly, each is billed for exactly its run time (unless [billing granularity](#billing-granularity) is set), and only GPU instances are billed (storage, network and CPU for tool calls have no line yet, see [Planned](#planned)).
+The cost is a **lower bound**: the least a cloud would charge for exactly what Opal simulated. Instances start and stop instantly, each is billed for exactly its run time (unless [billing granularity](#billing-granularity) is set). For now it bills the GPU instances only.
 
 ## Architecture
 
@@ -27,10 +27,10 @@ Plain functions in `opal/cost/cost_model.py` (plots in `opal/cost/plots.py`); `p
 
 - **Usage** reads the stage statistics (`StageStatistics.to_dict()`, the same content as `opal_stats.json`) and the `worker.hw` config; no prices.
 - **Profile** is a dated data file of instance prices; a new provider, region or date is a new file, not new code.
-- **Policy** is one way of computing cost, taken from a paper: a function registered by name in `POLICIES`.
+- **Policy** is one way of computing cost: a function registered by name in `POLICIES`.
 - **Report** is what gets written, printed and plotted.
 
-The layer runs from `OpalSimulator.run()` right after `write_simulation_data()`. The `cost` section is checked earlier, when `OpalSimulator` is built, by pricing an empty stage, so a wrong profile, policy, region or billing setting fails before the run.
+The layer runs from `OpalSimulator.run()` right after `write_simulation_data()`.
 
 ## Configuration
 
@@ -53,20 +53,20 @@ The simulated GPU is `worker.hw.gpu` (e.g. `"H100"`), matched case-insensitively
 
 ## Output
 
-With `simulation.save_simulation_data` on, each stage gets `stage_N/opal_cost.json` next to `opal_stats.json`, and with `-g` the [plots](#plots). Keys carry their unit: `_usd`, `_s`, `gpu_hours`, `_pct` (0-100). Main fields:
+With `simulation.save_simulation_data` on, each stage gets `stage_N/opal_cost.json` next to `opal_stats.json`, and with `-g` the [plots](#plots). Main fields:
 
 | Field | Meaning |
 |-------|---------|
 | `total_usd` | Cost of the stage. |
-| `per_request_usd`, `per_1M_tokens_usd` | `total_usd / finished_requests` and `total_usd / (input_tokens + output_tokens) * 1e6`; `null` if the divisor is 0. |
-| `per_1M_tokens_by_kind_usd`, `token_weights` | Price per 1M `output`, `recomputed_input` and `cached_input` tokens (see [Price per 1M tokens](#price-per-1m-tokens)) and the weights used; `null` without tokens. |
-| `breakdown_usd`, `gpu_hours` | Cost and GPU-hours per line; the lines add up to `total_usd`. `gpu_hour_rental`: `gpu_busy` (a worker's GPUs run a batch), `gpu_idle` (a worker is up, no batch), `gpu_unused` (rented GPUs holding no worker) and `billing_rounding`. |
-| `pricing`, `billing` | Region, pricing model, instance type and prices, mean `instances` rented, `gpus_used` / `gpus_rented`; the billing step and minimum. |
-| `sessions` | Agent traces only, else `null` (see [Per-session cost](#per-session-cost)). |
-| `usage` | Stage duration, GPU, GPUs per worker, mean workers, provisioned and busy GPU-hours, `busy_pct`, requests and tokens. |
-| `profile`, `by_region` | The price profile used; the same usage priced in every region of the profile, cheapest first. |
+| `per_request_usd`, `per_1M_tokens_usd` | Cost per finished request and per 1M tokens (input + output). |
+| `per_1M_tokens_by_kind_usd`, `token_weights` | Price per 1M output, recomputed input and cached input tokens, and the weights behind it (see [Price per 1M tokens](#price-per-1m-tokens)). |
+| `breakdown_usd`, `gpu_hours` | Cost and GPU-hours of each bill line: `gpu_busy`, `gpu_idle`, `gpu_unused`, `billing_rounding`. They add up to the total. |
+| `pricing`, `billing` | The instance chosen (type, region, price, how many) and the billing step. |
+| `usage` | What the stage used: duration, GPU, workers, busy GPU-hours, requests and tokens. |
+| `sessions` | Cost and time per session, agent traces only (see [Per-session cost](#per-session-cost)). |
+| `profile`, `by_region` | The price profile used, and the stage priced in each of its regions, cheapest first. |
 
-A summary per stage and the run total are printed after the stage summaries, and appended to `simulation.log` like them. For `configs/defaults.json` with the example profile from [Price profiles](#price-profiles):
+A summary per stage and the run total are printed after the stage summaries, and appended to `simulation.log` like them. For `configs/defaults.json` with the example profile from [Price profiles](#price-profiles); the two `sessions` lines are printed for agent traces only:
 
 ```
 ===== cost: stage_0 =====
@@ -80,17 +80,12 @@ per 1M    29.579 USD output, 8.874 USD recomputed input, 0.296 USD cached input 
           GPU idle (worker up, no batch)       0.002     1.8%      0.0140
           GPU unused (rented, no worker)       0.098    87.5%      0.6713
           total                                0.112   100.0%      0.7672
+sessions  <n> sessions, cost per session: median <x> USD, p90 <x> USD, max <x> USD
+          time per session (mean): <x> s open = <x> s at the LLM (queued or generating) + <x> s in gaps (tool or user), <x>% in gaps
 ===== cost: stage_1 =====
 ...
 ===== cost: run =====
 total     1.5442 USD over 2 stage(s)
-```
-
-Lines that cost nothing get no row. For an agent trace, two more lines give the cost per session and the mean session time:
-
-```
-sessions  <n> sessions, cost per session: median <x> USD, p90 <x> USD, max <x> USD
-          time per session (mean): <x> s open = <x> s at the LLM (queued or generating) + <x> s in gaps (tool or user), <x>% in gaps
 ```
 
 ### Price per 1M tokens
@@ -134,7 +129,7 @@ It reads `sim_config.json` and every `stage_N/opal_stats.json`; command-line opt
 
 ### `gpu_hour_rental`
 
-The GPU line of the cost model in CachedAttention (Gao et al., USENIX ATC 2024): rented instance-hours times the instance price. Whole instances are billed, as a cloud does.
+Rented instance-hours times the instance price. Whole instances are billed, as a cloud does.
 
 ```
 workers_per_instance = floor(gpus_per_instance / tp)
@@ -172,13 +167,12 @@ A cloud bills each instance in steps, with a minimum. With `billing_increment_s`
 
 1. Write a function `my_policy(usage, profile, cost_config)` in `opal/cost/cost_model.py`. `usage` is the dict from `stage_usage()`, `profile` the loaded price profile, `cost_config` the `cost` section. Return at least `{"breakdown_usd": {line: cost}}`; any other keys are copied into the report as-is. The console summary and the plots also read `pricing`, `billing` and `gpu_hours`, as returned by `gpu_hour_rental`.
 2. Register it in `POLICIES` and select it with `cost.policy`.
-3. Cite the paper it reproduces in the docstring, add a test with hand-checkable numbers in `tests/test_cost_model.py`, and describe it in this page.
 
 If a policy needs a quantity that `stage_usage()` doesn't return yet, add it there from the stage statistics.
 
 ## Per-session cost
 
-For an agent trace (the OTel trace replay, where every request carries a `session_id`), each stage's bill is also split between sessions: `gpu_busy` by weighted tokens, the rest of the bill by time open. A session's time open is split into time at the LLM (a request queued or generating) and gaps (none: a tool runs or the user thinks).
+For an agent trace (the OTel trace replay, where every request carries a `session_id`), each stage's bill is also split between sessions: `gpu_busy` by weighted tokens, the rest of the bill by time open. A session's time open is split into time at the LLM (a request queued or generating) and gaps (no request at the LLM: a tool runs or the user thinks).
 
 ```
 session_cost    = gpu_busy * weighted_tokens / total_weighted_tokens
@@ -204,10 +198,8 @@ The default is the middle of those ranges (`{"output": 1.0, "recomputed_input": 
 ## Assumptions
 
 - The instance is matched by `worker.hw.gpu` only. It is not checked that it has enough memory or local disk for the configured KV tiers; the timing model uses `worker.hw.tflops`/`mem_bw_TBps`, not the GPU name.
-- The instance price includes its CPUs, memory and local disk; keeping the KV between turns is a storage cost with no line yet.
-- "Busy" means a batch is running, whatever its size. Busy time after the run's last per-second sample (under a second) is not counted.
+- The instance price includes its CPUs, memory and local disk; storage outside the instance is not billed.
 - Each stage is billed as its own deployment, and a session that spans two stages is split per stage.
-- Everything but `gpu_busy` is split between sessions by time open. A trace replay ends with a tail where the last sessions run alone and the GPUs mostly wait; keep it in mind when comparing setups.
 
 ## Price profiles
 
@@ -229,22 +221,13 @@ Profiles are dated JSON snapshots under `cost-profiles/`, so a run's cost is rep
 }
 ```
 
-Prices are per hour for the whole instance, in US dollars (the report's `_usd` keys; a profile in another `currency` is rejected). Add a new dated file rather than editing an old one, so earlier results stay reproducible.
+Prices are per hour for the whole instance, in US dollars (the report's `_usd` keys; a profile in another `currency` is rejected).
 
 No profile ships with the repository. To try the cost layer, save the example above as a file (e.g. `cost-profiles/cloud/aws-example.json`) and point `cost.profile` to it: `configs/defaults.json` then runs on one `p5.48xlarge`, 1 of 8 GPUs used.
-
-## Planned
-
-Following [#58](https://github.com/IBM/opal-sim/issues/58):
-
-- **Storage options**: the instances priced as now, plus what keeping the KV tier would add on a storage service, e.g. a block volume of the tier's size, or a managed cache priced by capacity and data transferred.
-- A provisioning diagnosis (over/under-provisioned, bottleneck), on-prem TCO profiles, and pricing tool execution on CPU servers separately from the LLM on GPU servers.
-- Later: a scheduler that uses the cost model to pick the cheapest schedule.
 
 ## See also
 
 - [[Configuration Simulation]] — the `cost` keys next to every other config section.
 - [[Statistics collection and processing]] — the stage statistics the cost layer reads: `per_unit_workers`, `per_unit_gpu_busy_time`, `raw_session_ids`, `arrival_completion_times`.
 - [[Router]] — `_per_second_stats`, which samples the worker count and the GPU-busy seconds once per simulated second.
-- [[OTel Trace Replay]] — the workload that sets `session_id`, which the per-session split needs.
 - [[Testing]] — what `tests/test_cost_model.py` covers.
